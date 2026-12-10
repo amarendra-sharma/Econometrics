@@ -785,6 +785,7 @@ var NAV_GROUPS = [
     {h:'practice', ic:'\u270E', t:'Practice'}
   ]},
   {lbl:'Track', roles:['student','instructor','admin'], items:[
+    {h:'quizzes', ic:'\u2713', t:'Quizzes'},
     {h:'exams', ic:'\u23F1', t:'Exams'},
     {h:'progress', ic:'\u2606', t:'My Progress'}
   ]},
@@ -835,7 +836,7 @@ function markNav(hash){
 
 var ROUTES = {
   'home':vHome, 'chapters':vChapters, 'labs':vLabs, 'practice':vPractice,
-  'exams':vExams, 'progress':vProgress, 'certificate':vCertificate, 'about':vAbout,
+  'quizzes':vQuizzes, 'exams':vExams, 'progress':vProgress, 'certificate':vCertificate, 'about':vAbout,
   't-dashboard':vDashboard, 't-courses':vCourses, 't-roster':vRoster,
   't-gradebook':vGradebook, 't-analytics':vAnalytics, 't-exams':vExamAssembler,
   't-grade-written':vGradeWritten, 't-subscriptions':vSubscriptions, 't-diagnostics':vDiagnostics,
@@ -843,12 +844,13 @@ var ROUTES = {
 };
 function route(){
   if(typeof MNProctor !== 'undefined' && EXAM_CFG && EXAM_CFG.proctored && examState && !examState.submitted){ MNProctor.finish(); EXAM_CFG = null; }
+  if(typeof cqLeave === 'function'){ cqLeave(); }
   var hash = (location.hash || '#home').slice(1);
   var base = hash.split('?')[0];
   if(base.indexOf('lab/') === 0){ launchLab(base.slice(4)); return; }
   if(!ROUTES[base]){ base = 'home'; }
   if(!viewAllowed(base) && base !== 'home'){ el('view').innerHTML = msgPanel('Not available','That section is not available for your role.'); markNav(''); return; }
-  if(isAnon() && (base==='practice' || base==='exams' || base==='progress' || base==='certificate')){
+  if(isAnon() && (base==='practice' || base==='quizzes' || base==='exams' || base==='progress' || base==='certificate')){
     markNav(base); window.scrollTo(0,0);
     el('view').innerHTML = softWallHTML('Create a free account', 'Sign up to track your progress, practice with the question bank, and take exams \u2014 it is free, and anything you have already explored is saved to your new account.');
     return;
@@ -1532,6 +1534,255 @@ function reviewExam(examId, attemptNo){
   });
 }
 /* ============================================================
+   GRADED CHAPTER QUIZZES (eq-chapter-quiz edge function; table
+   eq_chapter_quizzes). One attempt per chapter per course,
+   timed, multiple-choice + numeric questions drawn per student.
+   A chapter's Deadlines date closes its quiz. On camera when the
+   course's quiz_camera_mode is flag/block (MNSelfStudy.quizGate).
+   These scores are the gradebook's Quizzes component.
+   ============================================================ */
+var cqState = null;
+/* called from route(): leaving a quiz page stops its clock display and saves the camera record
+   (the server-side timer keeps running; the student can resume from the Quizzes page) */
+function cqLeave(){
+  if(cqState && !cqState.done){
+    if(cqState.timer){ clearInterval(cqState.timer); }
+    cqState = null;
+    cqEndProctor();
+  }
+}
+function cqFmtWhen(ts){ return ts ? new Date(ts).toLocaleString() : ''; }
+function vQuizzes(){
+  if(!COURSE){
+    el('view').innerHTML = '<div class="page-h">Quizzes</div>' +
+      msgPanel('No course yet','Chapter quizzes are graded within a course. Join a course from Home to take them. Independent learners can use Practice freely.');
+    return;
+  }
+  el('view').innerHTML = '<div class="page-h">Chapter quizzes</div><div class="page-sub">' + esc(COURSE.title) +
+    ' · one attempt per chapter, timed, graded automatically.</div><div id="cq-host"><span class="spin"></span> Loading…</div>';
+  if(typeof MNSelfStudy !== 'undefined' && MNSelfStudy.prefetch){ MNSelfStudy.prefetch(COURSE.id); }
+  Promise.all([
+    SB.from('eq_quiz_deadlines').select('chapter, opens_at, closes_at').eq('course_id', COURSE.id),
+    SB.from('eq_chapter_quizzes').select('chapter, score_pct, submitted_at, expires_at, late').eq('course_id', COURSE.id).eq('student_id', SESSION.user.id),
+    SB.from('eq_courses').select('quiz_questions, quiz_minutes').eq('id', COURSE.id).maybeSingle()
+  ]).then(function(r){
+    if(r[1] && r[1].error){ el('cq-host').innerHTML = msgPanel('Quizzes unavailable', r[1].error.message); return; }
+    var dl = {}, mine = {};
+    ((r[0] && r[0].data) || []).forEach(function(d){ dl[Number(d.chapter)] = d; });
+    ((r[1] && r[1].data) || []).forEach(function(q){ mine[Number(q.chapter)] = q; });
+    var cfg = (r[2] && r[2].data) ? r[2].data : { quiz_questions:10, quiz_minutes:20 };
+    var NOW = Date.now();
+    var html = '<div class="panel"><p class="note">Each quiz has about ' + num(cfg.quiz_questions) + ' questions and a ' + num(cfg.quiz_minutes) +
+      '-minute timer that keeps running if you leave the page. You get one attempt. A chapter closes on its deadline.</p>' +
+      '<table><thead><tr><th>Chapter</th><th>Status</th><th>Closes</th><th class="num">Score</th><th></th></tr></thead><tbody>';
+    for(var i=0;i<CHAPTERS.length;i++){
+      var ch = Number(CHAPTERS[i].id), d = dl[ch] || {}, q = mine[ch];
+      var status = '', btn = '', score = '–';
+      var notOpen = d.opens_at && new Date(d.opens_at).getTime() > NOW;
+      var closed = d.closes_at && new Date(d.closes_at).getTime() < NOW;
+      if(q && q.submitted_at){ status = 'Submitted' + (q.late ? ' (late)' : ''); score = fmtPct(num(q.score_pct)); }
+      else if(q){ status = 'In progress'; btn = '<button class="btn sm" onclick="cqStart(' + ch + ')">Resume</button>'; }
+      else if(notOpen){ status = 'Opens ' + cqFmtWhen(d.opens_at); }
+      else if(closed){ status = 'Closed — not taken'; score = fmtPct(0); }
+      else { status = 'Open'; btn = '<button class="btn sm" onclick="cqConfirm(' + ch + ')">Start</button>'; }
+      html += '<tr><td>Ch ' + ch + ' — ' + esc(CHAPTERS[i].title) + '</td><td>' + esc(status) + '</td><td>' + esc(cqFmtWhen(d.closes_at)) +
+        '</td><td class="num">' + score + '</td><td>' + btn + '</td></tr>';
+    }
+    html += '</tbody></table></div>';
+    el('cq-host').innerHTML = html;
+  });
+}
+function cqConfirm(ch){
+  var cam = (typeof MNSelfStudy !== 'undefined' && MNSelfStudy.isSelfStudyCached) ? MNSelfStudy.isSelfStudyCached(COURSE.id) : false;
+  openModal('<h2>Start the Chapter ' + ch + ' quiz?</h2>' +
+    '<p>You get <b>one attempt</b>. The timer starts now and keeps running if you close the page; you can come back and resume until it runs out.</p>' +
+    (cam ? '<p>This quiz is taken <b>on camera</b>: you will be asked to allow your webcam first.</p>' : '') +
+    '<div class="row"><button class="btn" onclick="closeModal();cqStart(' + ch + ')">Start quiz</button>' +
+    '<button class="btn ghost" onclick="closeModal()">Cancel</button></div>');
+}
+function cqStart(ch){
+  var area = el('view');
+  function go(){ cqIssue(ch); }
+  if(typeof MNSelfStudy !== 'undefined' && MNSelfStudy.quizGate){
+    if(MNSelfStudy.quizGate(area, ch, COURSE.id, go)){ return; }
+  }
+  go();
+}
+function cqIssue(ch){
+  el('view').innerHTML = '<div class="panel"><span class="spin"></span> Preparing your quiz…</div>';
+  callEdge('eq-chapter-quiz', { action:'start', course_id: COURSE.id, chapter: ch }).then(function(res){
+    if(res.error || !res.items){
+      cqEndProctor();
+      el('view').innerHTML = msgPanel('Cannot start the quiz', res.error || 'The quiz could not be issued.') +
+        '<div class="row"><a class="btn ghost" href="#quizzes">Back to quizzes</a></div>';
+      return;
+    }
+    cqState = { ch: ch, items: res.items, answers: {}, done: false, timer: null,
+      deadline: (res.seconds_left != null) ? (Date.now() + res.seconds_left * 1000) : null };
+    if(typeof MNProctor !== 'undefined' && MNProctor.isActive && MNProctor.isActive() && MNProctor.onAutoSubmit){
+      MNProctor.onAutoSubmit(function(){ cqSubmit(true); });
+    }
+    try { var saved =JSON.parse(localStorage.getItem('eqcq:' + COURSE.id + ':' + ch) || '{}'); if(saved && typeof saved === 'object'){ cqState.answers = saved; } } catch(e){}
+    cqRender();
+  });
+}
+function cqRender(){
+  var s = cqState, html = '<div class="row" style="justify-content:space-between;align-items:flex-start">' +
+    '<div><div class="page-h" style="font-size:24px">Chapter ' + s.ch + ' quiz</div><div class="page-sub">' + s.items.length +
+    ' questions · one attempt</div></div><div class="countdown" id="cq-cd"></div></div>';
+  for(var i=0;i<s.items.length;i++){
+    var it = s.items[i], cur = s.answers[it.item_id];
+    html += '<div class="q-card" style="margin-bottom:12px"><div class="meta">Question ' + (i+1) + ' · ' + it.points + ' pt</div>' +
+      '<div style="font-size:15.5px;margin:8px 0 12px">' + esc(it.prompt) + '</div>';
+    if(it.item_type === 'multiple_choice' && it.options){
+      var keys = Object.keys(it.options);
+      for(var k=0;k<keys.length;k++){
+        html += '<label class="opt' + (cur===keys[k]?' sel':'') + '" data-i="' + i + '" data-k="' + esc(keys[k]) + '" onclick="cqPick(this)"><b>' +
+          esc(keys[k]) + '.</b> ' + esc(it.options[keys[k]]) + '</label>';
+      }
+    } else {
+      html += '<input type="text" data-i="' + i + '" oninput="cqType(this)" value="' + esc(cur||'') + '" placeholder="Numeric answer" ' +
+        'style="width:240px;background:var(--bg);border:1px solid var(--line);color:var(--ink);border-radius:10px;padding:10px 12px;font-family:var(--mono)">';
+    }
+    html += '<div class="cq-res" id="cq-r-' + i + '"></div></div>';
+  }
+  html += '<div class="msg" id="cq-msg"></div><div class="row"><button class="btn gold" id="cq-submit" onclick="cqSubmit(false)">Submit quiz</button></div>';
+  el('view').innerHTML = html;
+  cqTick();
+}
+function cqSave(){ try { localStorage.setItem('eqcq:' + COURSE.id + ':' + cqState.ch, JSON.stringify(cqState.answers)); } catch(e){} }
+function cqPick(node){
+  if(!cqState || cqState.done){ return; }
+  var i = Number(node.getAttribute('data-i'));
+  var sibs = el('view').querySelectorAll('.opt[data-i="' + i + '"]');
+  for(var j=0;j<sibs.length;j++){ sibs[j].classList.remove('sel'); }
+  node.classList.add('sel');
+  cqState.answers[cqState.items[i].item_id] = node.getAttribute('data-k');
+  cqSave();
+}
+function cqType(node){
+  if(!cqState || cqState.done){ return; }
+  cqState.answers[cqState.items[Number(node.getAttribute('data-i'))].item_id] = node.value;
+  cqSave();
+}
+function cqTick(){
+  if(cqState.timer){ clearInterval(cqState.timer); }
+  function draw(){
+    var cd = el('cq-cd');
+    if(!cqState || cqState.done || !cd){ if(cqState && cqState.timer){ clearInterval(cqState.timer); } return; }
+    if(cqState.deadline == null){ cd.textContent = ''; return; }
+    var left = Math.max(0, Math.round((cqState.deadline - Date.now()) / 1000));
+    var m = Math.floor(left/60), sec = left % 60;
+    cd.textContent = m + ':' + (sec < 10 ? '0' : '') + sec;
+    if(left <= 0){ clearInterval(cqState.timer); cqSubmit(true); }
+  }
+  draw();
+  cqState.timer = setInterval(draw, 1000);
+}
+function cqEndProctor(){
+  if(typeof MNSelfStudy !== 'undefined' && MNSelfStudy.quizDone){ return MNSelfStudy.quizDone(); }
+  return Promise.resolve();
+}
+function cqSubmit(auto){
+  var s = cqState; if(!s || s.done || s.sending){ return; }
+  if(!auto){
+    var blank = 0; for(var i=0;i<s.items.length;i++){ var a = s.answers[s.items[i].item_id]; if(a==null || a===''){ blank++; } }
+    if(blank && !window.confirm(blank + ' question(s) are unanswered. Submit anyway?')){ return; }
+  }
+  s.sending = true;
+  var b = el('cq-submit'); if(b){ b.disabled = true; }
+  setMsg('cq-msg', auto ? 'Time is up — submitting…' : 'Submitting…');
+  callEdge('eq-chapter-quiz', { action:'submit', course_id: COURSE.id, chapter: s.ch, answers: s.answers }).then(function(res){
+    s.sending = false;
+    if(res.error && !res.done){ setMsg('cq-msg', res.error + ' — try Submit again.', 'err'); if(b){ b.disabled = false; } return; }
+    s.done = true; if(s.timer){ clearInterval(s.timer); }
+    try { localStorage.removeItem('eqcq:' + COURSE.id + ':' + s.ch); } catch(e){}
+    cqEndProctor();
+    var ok = {}; (res.results || []).forEach(function(x){ ok[x.item_id] = x.is_correct; });
+    for(var j=0;j<s.items.length;j++){
+      var r = el('cq-r-' + j), id = s.items[j].item_id;
+      if(r && ok.hasOwnProperty(id)){ r.innerHTML = ok[id] ? '<span class="msg ok">Correct</span>' : '<span class="msg err">Incorrect</span>'; }
+    }
+    var inputs = el('view').querySelectorAll('input[data-i]'); for(var k=0;k<inputs.length;k++){ inputs[k].disabled = true; }
+    var line = res.done ? ('Already submitted. Score: ' + fmtPct(num(res.score_pct)))
+      : ('Score: ' + fmtPct(num(res.score_pct)) + ' (' + num(res.points_earned) + ' / ' + num(res.points_possible) + ' pt)' + (res.late ? ' — recorded as late' : ''));
+    el('cq-msg').className = 'msg ok'; el('cq-msg').innerHTML = esc(line) + ' &nbsp;<a class="btn ghost sm" href="#quizzes">Back to quizzes</a>';
+    if(b && b.parentNode){ b.parentNode.removeChild(b); }
+  });
+}
+
+/* ---------- instructor: quiz settings + results ---------- */
+function quizSettingsModal(id){
+  var c = courseById(id);
+  var mode = c.quiz_camera_mode || 'off';
+  function o(v, t){ return '<option value="' + v + '"' + (mode===v?' selected':'') + '>' + t + '</option>'; }
+  openModal('<h2>Chapter quizzes — ' + esc(c.title) + '</h2>' +
+    '<div class="row"><div class="field" style="flex:1"><label>Questions per quiz</label><input id="qs-n" type="number" min="1" max="40" value="' + (c.quiz_questions||10) + '"></div>' +
+    '<div class="field" style="flex:1"><label>Time limit (minutes)</label><input id="qs-m" type="number" min="1" max="240" value="' + (c.quiz_minutes||20) + '"></div></div>' +
+    '<div class="field"><label>Camera on graded quizzes</label><select id="qs-cam">' + o('off','Off') + o('flag','On — flag problems for review') + o('block','On — required to take the quiz') + '</select></div>' +
+    '<p class="note">About 70% multiple choice and 30% numeric, drawn separately for each student. Quizzes open now and close on each chapter’s date under <b>Deadlines</b>. ' +
+    'Changes apply to quizzes not yet started.</p>' +
+    '<div class="msg" id="qs-msg"></div><div class="row"><button class="btn" onclick="saveQuizSettings(\'' + id + '\')">Save</button>' +
+    '<button class="btn ghost" onclick="quizResultsModal(\'' + id + '\')">Results…</button><button class="btn ghost" onclick="closeModal()">Cancel</button></div>');
+}
+function saveQuizSettings(id){
+  var rec = { quiz_questions: Math.max(1, Math.min(40, Math.round(num(el('qs-n').value)) || 10)),
+              quiz_minutes: Math.max(1, Math.min(240, Math.round(num(el('qs-m').value)) || 20)),
+              quiz_camera_mode: el('qs-cam').value };
+  setMsg('qs-msg','Saving…');
+  SB.from('eq_courses').update(rec).eq('id', id).then(function(r){
+    if(r.error){ setMsg('qs-msg', r.error.message, 'err'); return; }
+    loadProfile().then(function(){ closeModal(); renderCoursesList(); });
+  });
+}
+var qrRows = [];
+function quizResultsModal(id){
+  var opts = '';
+  for(var i=0;i<CHAPTERS.length;i++){ opts += '<option value="' + CHAPTERS[i].id + '">Ch ' + CHAPTERS[i].id + ' — ' + esc(CHAPTERS[i].title) + '</option>'; }
+  openModal('<h2>Quiz results — ' + esc(courseById(id).title) + '</h2>' +
+    '<div class="field"><label>Chapter</label><select id="qr-ch" onchange="loadQuizResults(\'' + id + '\')">' + opts + '</select></div>' +
+    '<div id="qr-host">Loading…</div><div id="qr-log" style="margin-top:10px"></div>' +
+    '<div class="row"><button class="btn ghost" onclick="closeModal()">Close</button></div>');
+  loadQuizResults(id);
+}
+function loadQuizResults(id){
+  var ch = Number(el('qr-ch').value);
+  el('qr-log').innerHTML = '';
+  Promise.all([
+    SB.from('eq_gradebook_v').select('student_id, full_name, email').eq('course_id', id),
+    SB.from('eq_chapter_quizzes').select('id, student_id, score_pct, submitted_at, late').eq('course_id', id).eq('chapter', ch)
+  ]).then(function(r){
+    if(r[1].error){ el('qr-host').innerHTML = '<p class="msg err">' + esc(r[1].error.message) + '</p>'; return; }
+    var by = {}; (r[1].data||[]).forEach(function(q){ by[q.student_id] = q; });
+    qrRows = [];
+    var html = '<table><thead><tr><th>Student</th><th>Status</th><th class="num">Score</th><th></th></tr></thead><tbody>';
+    (r[0].data||[]).forEach(function(st){
+      var q = by[st.student_id];
+      var status = !q ? 'Not started' : (q.submitted_at ? ('Submitted ' + new Date(q.submitted_at).toLocaleString() + (q.late?' (late)':'')) : 'In progress');
+      var idx = qrRows.length; qrRows.push({ q:q, sid:st.student_id, name:st.full_name||st.email });
+      html += '<tr><td>' + esc(st.full_name||st.email) + '</td><td>' + esc(status) + '</td><td class="num">' + (q && q.submitted_at ? fmtPct(num(q.score_pct)) : '–') + '</td><td>' +
+        '<button class="btn ghost sm" onclick="quizIntegrity(\'' + id + '\',' + ch + ')">Camera log</button>' +
+        (q ? ' <button class="btn ghost sm" onclick="quizReset(\'' + id + '\',' + idx + ')" title="Delete this attempt so the student can take the quiz again">Reset</button>' : '') +
+        '</td></tr>';
+    });
+    if(!(r[0].data||[]).length){ html += '<tr><td colspan="4" class="note">No enrolled students.</td></tr>'; }
+    el('qr-host').innerHTML = html + '</tbody></table>';
+  });
+}
+function quizIntegrity(id, ch){
+  if(typeof MNProctor === 'undefined'){ el('qr-log').innerHTML = '<p class="note">The camera component is not loaded.</p>'; return; }
+  MNProctor.renderIntegrityLog('quiz-ch' + ch + '-' + id, el('qr-log'));
+}
+function quizReset(id, idx){
+  var row = qrRows[idx]; if(!row || !row.q){ return; }
+  if(!window.confirm('Delete ' + row.name + '’s attempt on this quiz? Their score is removed and they can take it again with new questions.')){ return; }
+  SB.from('eq_chapter_quizzes').delete().eq('id', row.q.id).then(function(r){
+    if(r.error){ window.alert(r.error.message); return; }
+    loadQuizResults(id);
+  });
+}
+
+/* ============================================================
    Gradebook computation (single student, client-side)
    Components: reading, quizzes (both from eq_chapter_progress),
    labs (best per lab), midterm, final (per attempt_scoring).
@@ -1548,14 +1799,18 @@ function computeCompletion(studentId, course){
     course ? SB.from('eq_exams').select('*').eq('course_id', course.id).eq('is_published', true) : Promise.resolve({data:[]}),
     course ? SB.from('eq_attempts').select('exam_id, attempt_no, points_earned, graded_at, item_id').eq('student_id', studentId).eq('course_id', course.id) : Promise.resolve({data:[]}),
     course ? SB.from('eq_quiz_deadlines').select('chapter, closes_at').eq('course_id', course.id) : Promise.resolve({data:[]}),
-    SB.from('eq_labs').select('id, chapter')
+    SB.from('eq_labs').select('id, chapter'),
+    course ? SB.from('eq_chapter_quizzes').select('chapter, score_pct, submitted_at').eq('course_id', course.id).eq('student_id', studentId) : Promise.resolve({data:[]})
   ]).then(function(r){
     var cp = r[0].data || [], lr = r[1].data || [], exams = r[2].data || [], att = r[3].data || [];
+    /* graded chapter quizzes (eq_chapter_quizzes): the Quizzes component when in a course */
+    var cqOn = !!course && r[6] && !r[6].error, cqBy = {}, cqSum = 0;
+    if(cqOn){ (r[6].data||[]).forEach(function(q){ if(q.submitted_at){ var v = Math.max(0, Math.min(100, num(q.score_pct))); cqBy[Number(q.chapter)] = v; cqSum += v; } }); }
     /* reading + quizzes */
     var sumPct = 0, engaged = 0, byCh = {};
     for(var i=0;i<cp.length;i++){ byCh[cp[i].chapter] = num(cp[i].percent); }
     for(var c=1;c<=TOTAL_CHAPTERS;c++){ var p = byCh[c]||0; sumPct += Math.min(100,p); if(p>=1){ engaged++; } }
-    var quizzesPct = sumPct / TOTAL_CHAPTERS;
+    var quizzesPct = cqOn ? (cqSum / TOTAL_CHAPTERS) : (sumPct / TOTAL_CHAPTERS);
     var readingPct = (engaged / TOTAL_CHAPTERS) * 100;
     /* labs: best per lab, averaged over attempted */
     var bestLab = {}; for(var k=0;k<lr.length;k++){ var s=num(lr[k].score); if(bestLab[lr[k].lab_id]==null||s>bestLab[lr[k].lab_id]){ bestLab[lr[k].lab_id]=s; } }
@@ -1599,7 +1854,7 @@ function computeCompletion(studentId, course){
       var p0 = byCh[dueCh[dc]] || 0;
       if(p0 > 100){ p0 = 100; } if(p0 < 0){ p0 = 0; }
       if(p0 >= 1){ dRead += 100; }
-      dQuiz += p0;
+      dQuiz += cqOn ? (cqBy[dueCh[dc]] || 0) : p0;
     }
     var dueLabIds = [];
     ((r[5] && r[5].data) ? r[5].data : []).forEach(function(L){ if(dueChSet[Number(L.chapter)]){ dueLabIds.push(L.id); } });
@@ -1800,7 +2055,8 @@ function renderCoursesList(){
       '<span class="pill">Final ' + c.weight_final + '</span></div>' +
       '<div class="row" style="margin-top:10px"><button class="btn ghost sm" onclick="editCourseModal(\'' + c.id + '\')">Edit weights</button>' +
       '<button class="btn ghost sm" onclick="deadlinesModal(\'' + c.id + '\')" title="Set when each chapter\u2019s reading, quiz and lab are due">Deadlines</button>' +
-      '<button class="btn ghost sm" onclick="gradeScaleModal(\'' + c.id + '\')" title="Set the percentage cut-offs for each letter grade">Grade scale</button></div></div>';
+      '<button class="btn ghost sm" onclick="gradeScaleModal(\'' + c.id + '\')" title="Set the percentage cut-offs for each letter grade">Grade scale</button>' +
+      '<button class="btn ghost sm" onclick="quizSettingsModal(\'' + c.id + '\')" title="Chapter quiz length, timer, camera and results">Quizzes</button></div></div>';
   }
   el('courses-host').innerHTML = html;
 }
@@ -1810,6 +2066,7 @@ function newCourseModal(){
     '<div class="field"><label>Term</label><input id="c-term" type="text" placeholder="Summer 2026"></div>' +
     '<div class="field"><label>Description</label><textarea id="c-desc"></textarea></div>' +
     weightFields(10,20,20,20,30) +
+    '<div class="field"><label>Camera on graded chapter quizzes</label><select id="c-qcam"><option value="block" selected>On \u2014 required</option><option value="flag">On \u2014 flag for review</option><option value="off">Off</option></select></div>' +
     '<div class="msg" id="c-msg"></div>' +
     '<div class="row"><button class="btn" onclick="createCourse()">Create</button><button class="btn ghost" onclick="closeModal()">Cancel</button></div>');
 }
@@ -1831,6 +2088,7 @@ function createCourse(){
   if(sum!==100){ setMsg('c-msg','Weights must sum to 100 (currently ' + sum + ').','err'); return; }
   var title = el('c-title').value.trim(); if(!title){ setMsg('c-msg','Title required.','err'); return; }
   var rec = { owner_id: SESSION.user.id, title:title, term:el('c-term').value.trim(), description:el('c-desc').value.trim() };
+  if(el('c-qcam')){ rec.quiz_camera_mode = el('c-qcam').value; }
   for(var key in w){ if(w.hasOwnProperty(key)){ rec[key]=w[key]; } }
   setMsg('c-msg','Creating\u2026');
   SB.from('eq_courses').insert(rec).select().then(function(r){
@@ -2022,8 +2280,11 @@ function loadGradebook(){
     SB.from('eq_quiz_deadlines').select('chapter, closes_at').eq('course_id', gbCourse),
     pageAll('eq_chapter_progress', 'student_id, chapter, percent'),
     pageAll('eq_lab_results', 'student_id, lab_id, score'),
-    SB.from('eq_labs').select('id, chapter')
+    SB.from('eq_labs').select('id, chapter'),
+    pageAll('eq_chapter_quizzes', 'student_id, chapter, score_pct, submitted_at')
   ]).then(function(r){
+    /* graded chapter quizzes: per student, sum of scores (all chapters) and over due chapters */
+    var cqOk = r[6] && !r[6].error, cqAll = {}, cqDue = {};
     var rows = r[0].data||[]; var exams = r[1].data||[];
     var totalByKind = { midterm:0, final:0 };
     for(var e=0;e<exams.length;e++){ totalByKind[exams[e].kind] = (totalByKind[exams[e].kind]||0) + num(exams[e].total_points); }
@@ -2048,8 +2309,17 @@ function loadGradebook(){
       if(dRead[sid]==null){ dRead[sid]=0; dQuiz[sid]=0; }
       var pc = num(p.percent); if(pc<0){ pc=0; } if(pc>100){ pc=100; }
       if(pc>=1){ dRead[sid] += 100; }      // reading is engaged / not engaged
-      dQuiz[sid] += pc;
+      if(!cqOk){ dQuiz[sid] += pc; }
     });
+    if(cqOk){
+      (r[6].data||[]).forEach(function(q){
+        if(!q.submitted_at){ return; }
+        var v = Math.max(0, Math.min(100, num(q.score_pct)));
+        cqAll[q.student_id] = (cqAll[q.student_id]||0) + v;
+        if(dueChSet[Number(q.chapter)]){ cqDue[q.student_id] = (cqDue[q.student_id]||0) + v; }
+      });
+      for(var cqs in cqDue){ if(cqDue.hasOwnProperty(cqs)){ dQuiz[cqs] = cqDue[cqs]; } }
+    }
     // per student: best score on each due lab, labs not attempted counting 0
     var bestLab = {};
     (r[4].data||[]).forEach(function(x){
@@ -2079,7 +2349,7 @@ function loadGradebook(){
       var g = rows[i];
       /* view gives reading_pct (avg percent), labs_avg, practice_points, midterm_points, final_points */
       var reading = num(g.reading_pct);              /* completion-ish percent */
-      var quizzes = num(g.reading_pct);              /* same source in this build */
+      var quizzes = cqOk ? ((cqAll[g.student_id]||0) / TOTAL_CHAPTERS) : num(g.reading_pct);   /* graded chapter quizzes */
       var labs = g.labs_avg!=null ? num(g.labs_avg) : null;
       var midPct = totalByKind.midterm>0 ? Math.min(100, num(g.midterm_points)/totalByKind.midterm*100) : null;
       var finPct = totalByKind.final>0 ? Math.min(100, num(g.final_points)/totalByKind.final*100) : null;
