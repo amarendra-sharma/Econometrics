@@ -348,6 +348,8 @@ td.num,th.num{text-align:right;font-family:var(--mono)}
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script src="mn-proctor.js"></script>
+<script src="sheetwise-core.js?v=sw1"></script>
+<script src="eq-sw-portal.js?v=sw1"></script>
 <script src="mn-selfstudy.js"></script>
 <script>
 /* ============================================================
@@ -1365,8 +1367,8 @@ function vExams(){
   }
   el('view').innerHTML = '<div class="page-h">Exams</div><div class="page-sub">' + esc(COURSE.title) + '</div><div id="ex-list">Loading\u2026</div>';
   SB.from('eq_exams').select('*').eq('course_id', COURSE.id).eq('is_published', true).order('kind').then(function(r){
-    var exams = r && r.data ? r.data : [];
-    if(!exams.length){ el('ex-list').innerHTML = msgPanel('No published exams','Your instructor has not published an exam yet.'); return; }
+    var exams = (r && r.data ? r.data : []).filter(function(x){ return !x.is_manual; });
+    if(!exams.length){ el('ex-list').innerHTML = msgPanel('No published exams','Your instructor has not published an exam yet.'); if(window.SWPortal && SWPortal.studentSection){ SWPortal.studentSection(el('ex-list')); } return; }
     var html = '<div class="cards">';
     for(var i=0;i<exams.length;i++){
       var x = exams[i];
@@ -1382,6 +1384,7 @@ function vExams(){
     }
     html += '</div>';
     el('ex-list').innerHTML = html;
+    if(window.SWPortal && SWPortal.studentSection){ SWPortal.studentSection(el('ex-list')); }
   });
 }
 var EXAM_CFG = null;
@@ -3857,6 +3860,7 @@ function vExamAssembler(){
     '<div class="row" style="margin:6px 0 12px"><button class="btn ghost sm" onclick="adoptSelfPaced()">Adopt self-paced module (Midterm + Final)</button>' +
     '<span class="note" style="align-self:center;margin-left:8px">Copies the ready-made Part I &amp; Part II exams into this course as drafts.</span></div>' +
     '<div id="asm-existing"></div>' +
+    '<div id="asm-paper"></div>' +
     '<div class="panel"><h2>Build a new exam</h2><div id="asm-build"></div></div>';
   if(asmCourse){ loadExistingExams(); renderAssembler(); }
 }
@@ -3877,9 +3881,60 @@ function viewIntegrity(examId){
 }
 function asmSwitch(id){ asmCourse = id; asmSelected = []; loadExistingExams(); renderAssembler(); }
 function asmProctorToggle(){ var r = el('asm-cam-row'); var on = el('asm-proctor') && el('asm-proctor').checked; if(r){ r.style.display = on ? '' : 'none'; } }
+/* Paper exams: eq_exams rows with is_manual = true, printed, scanned and graded
+   with Sheetwise (eq-sw-portal.js). eq_paper_save() writes the results as
+   graded eq_attempts, so the gradebook counts them as this course's Midterm or
+   Final. They never appear on the student Exams page as an online exam. */
+function renderPaperExams(all){
+  var host = el('asm-paper'); if(!host){ return; }
+  var paper = (all||[]).filter(function(x){ return x.is_manual; });
+  var onlinePub = {}; (all||[]).forEach(function(x){ if(!x.is_manual && x.is_published){ onlinePub[x.kind] = true; } });
+  var html = '<div class="panel"><h2>Paper exams</h2>' +
+    '<p class="note">Exams given in person. <b>Bubble sheets</b> prints answer sheets (questions come from any exam above, published or not), reads the scans and grades them. Results count as this course\u2019s Midterm or Final.</p>' +
+    '<div class="row" style="gap:8px;align-items:flex-end;flex-wrap:wrap;margin:8px 0 12px">' +
+    '<label style="flex:1;min-width:180px">New paper exam<br><input id="pe-name" placeholder="e.g. Final exam (in person)" style="width:100%"></label>' +
+    '<label>Counts as<br><select id="pe-kind"><option value="midterm">Midterm</option><option value="final">Final</option></select></label>' +
+    '<button class="btn sm" onclick="addPaperExam()">Add paper exam</button></div>';
+  if(paper.length){
+    html += '<table><thead><tr><th>Paper exam</th><th>Counts as</th><th class="num">Points</th><th></th></tr></thead><tbody>';
+    for(var i=0;i<paper.length;i++){ var x = paper[i];
+      html += '<tr><td>' + esc(x.title) + (onlinePub[x.kind] ? '<div class="note" style="color:#FBBF24">A published online ' + esc(x.kind) + ' also exists. The gradebook counts one ' + esc(x.kind) + '; unpublish the one you are not using.</div>' : '') + '</td>' +
+        '<td>' + esc(x.kind) + '</td><td class="num">' + num(x.total_points) + '</td>' +
+        '<td><div class="row" style="gap:6px;justify-content:flex-end;flex-wrap:wrap">' +
+        '<button class="btn sm" onclick="openPaperSheets(\'' + x.id + '\')">Bubble sheets</button>' +
+        '<button class="btn ghost sm" onclick="deletePaperExam(\'' + x.id + '\')">Delete</button></div></td></tr>';
+    }
+    html += '</tbody></table>';
+  }
+  html += '</div>';
+  host.innerHTML = html;
+  window._paperExams = paper;
+}
+function addPaperExam(){
+  var name = (el('pe-name').value||'').trim();
+  if(!asmCourse){ alert('Pick one of your courses first.'); return; }
+  if(!name){ alert('Enter a name for the paper exam.'); return; }
+  SB.from('eq_exams').insert({ course_id: asmCourse, kind: el('pe-kind').value, title: name, is_manual: true, is_published: true, proctored: false, item_ids: [], total_points: 0 }).then(function(res){
+    if(res.error){ alert('Could not add: ' + res.error.message); return; }
+    loadExistingExams();
+  });
+}
+function openPaperSheets(id){
+  if(typeof SWPortal === 'undefined'){ alert('Bubble-sheet module (eq-sw-portal.js) did not load. Hard-refresh the page.'); return; }
+  var t = 'Paper exam'; (window._paperExams||[]).forEach(function(x){ if(x.id === id){ t = x.title; } });
+  SWPortal.open(id, t, asmCourse);
+}
+function deletePaperExam(id){
+  if(!confirm('Delete this paper exam, its bubble sheets and the scores recorded from them? This cannot be undone.')){ return; }
+  SB.from('eq_attempts').delete().eq('exam_id', id).then(function(){
+    return SB.from('eq_exams').delete().eq('id', id);
+  }).then(function(res){ if(res && res.error){ alert(res.error.message); } loadExistingExams(); });
+}
 function loadExistingExams(){
   SB.from('eq_exams').select('*').eq('course_id', asmCourse).order('kind').then(function(r){
-    var exams = r.data||[];
+    var allExams = r.data||[];
+    try{ renderPaperExams(allExams); }catch(_pe){}
+    var exams = allExams.filter(function(x){ return !x.is_manual; });
     var html = '<div class="panel"><h2>Existing exams</h2>';
     if(!exams.length){ html += '<p class="note">None yet.</p>'; }
     else { html += '<table><thead><tr><th>Title</th><th>Kind</th><th class="num">Items</th><th class="num">Points</th><th>Status</th><th></th></tr></thead><tbody>';
