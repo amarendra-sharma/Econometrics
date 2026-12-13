@@ -347,6 +347,7 @@ td.num,th.num{text-align:right;font-family:var(--mono)}
 <div id="cert-print"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script src="mn-course-files.js?v=1" data-fam="eq" data-client="SB"></script>
 <script src="mn-proctor.js"></script>
 <script src="sheetwise-core.js?v=sw1"></script>
 <script src="eq-sw-portal.js?v=sw1"></script>
@@ -782,7 +783,8 @@ var NAV_GROUPS = [
     {h:'home', ic:'\u25C8', t:'Home'},
     {h:'chapters', ic:'\u2630', t:'Textbook'},
     {h:'labs', ic:'\u269B', t:'Labs'},
-    {h:'practice', ic:'\u270E', t:'Practice'}
+    {h:'practice', ic:'\u270E', t:'Practice'},
+    {h:'materials', ic:'\u25A3', t:'Materials'}
   ]},
   {lbl:'Track', roles:['student','instructor','admin'], items:[
     {h:'quizzes', ic:'\u2713', t:'Quizzes'},
@@ -793,6 +795,7 @@ var NAV_GROUPS = [
     {h:'t-dashboard', ic:'\u25A4', t:'Dashboard'},
     {h:'t-courses', ic:'\u25A6', t:'Courses'},
     {h:'t-roster', ic:'\u26C2', t:'Roster'},
+    {h:'t-materials', ic:'\u25A3', t:'Materials'},
     {h:'t-gradebook', ic:'\u2261', t:'Gradebook'},
     {h:'t-analytics', ic:'\u2248', t:'Analytics'},
     {h:'t-exams', ic:'\u270E', t:'Exams'},
@@ -838,6 +841,7 @@ var ROUTES = {
   'home':vHome, 'chapters':vChapters, 'labs':vLabs, 'practice':vPractice,
   'quizzes':vQuizzes, 'exams':vExams, 'progress':vProgress, 'certificate':vCertificate, 'about':vAbout,
   't-dashboard':vDashboard, 't-courses':vCourses, 't-roster':vRoster,
+  'materials':vMaterials, 't-materials':vTMaterials,
   't-gradebook':vGradebook, 't-analytics':vAnalytics, 't-exams':vExamAssembler,
   't-grade-written':vGradeWritten, 't-subscriptions':vSubscriptions, 't-diagnostics':vDiagnostics,
   'a-platform':vPlatform, 'a-instructors':vInstructors
@@ -2005,6 +2009,88 @@ function courseSelector(current, onchangeFn){
   return html;
 }
 function courseById(id){ for(var i=0;i<MY_COURSES.length;i++){ if(MY_COURSES[i].id===id){ return MY_COURSES[i]; } } return MY_COURSES[0]; }
+/* ============================================================
+   MATERIALS — lecture links and uploaded files (eq_materials).
+   Uploads go through mn-course-files.js (25 MB per file, 300 MB per course).
+   ============================================================ */
+var matCourse = null;
+function eqMatIcon(k){ return k==='video'?'🎥':(k==='slides'?'📊':(k==='syllabus'?'📄':'🔗')); }
+function eqMatLink(m, style){
+  if(m.body && typeof MNSelfStudy!=='undefined' && MNSelfStudy.bodyLink){ return MNSelfStudy.bodyLink(m, style); }
+  return '<a href="'+esc(m.url||'#')+'" target="_blank" rel="noopener" style="'+style+'">'+esc(m.title)+'</a>';
+}
+function vMaterials(){
+  el('view').innerHTML = '<div class="page-h">Materials</div><div class="page-sub">Lecture videos, slides and files from your instructor.</div><div id="mat-host"><span class="spin"></span> Loading…</div>';
+  var host = el('mat-host');
+  if(isAnon()){ host.innerHTML = '<div class="banner">Sign in and join your class to see your instructor’s materials.</div>'; return; }
+  if(!COURSE || !COURSE.id){ host.innerHTML = '<div class="banner">Join your instructor’s course to see the materials they share. <button class="btn ghost sm" onclick="openJoin()">Join a course</button></div>'; return; }
+  SB.from('eq_materials').select('*').eq('course_id', COURSE.id).order('created_at', { ascending: true }).then(function(r){
+    var rows = (r && r.data) || [];
+    if(!rows.length){ host.innerHTML = '<div class="panel"><p>No materials yet. When your instructor shares lecture videos, slides or files, they appear here.</p></div>'; return; }
+    host.innerHTML = '<div class="panel">' + rows.map(function(m){
+      return '<div style="padding:9px 0;border-bottom:1px solid var(--line)"><span style="margin-right:8px;font-size:16px">' + eqMatIcon(m.kind) + '</span>' +
+        eqMatLink(m, 'color:var(--teal-bright);text-decoration:none;font-size:15px;') + '</div>';
+    }).join('') + '</div>';
+    if(typeof MNSelfStudy!=='undefined' && MNSelfStudy.wireBodies){ MNSelfStudy.wireBodies(host); }
+  }, function(){ host.innerHTML = '<div class="banner">Materials could not be loaded. Please refresh.</div>'; });
+}
+function vTMaterials(){
+  if(!matCourse || !MY_COURSES.some(function(c){ return c.id === matCourse; })){ matCourse = MY_COURSES.length ? MY_COURSES[0].id : null; }
+  el('view').innerHTML = '<div class="page-h">Course Materials</div><div class="page-sub">Share lecture videos, slides and files with your students.</div>' +
+    courseSelector(matCourse, 'tmatSwitch') + '<div id="tmat-host"></div>';
+  if(matCourse){ renderTMat(); }
+}
+function tmatSwitch(id){ matCourse = id; renderTMat(); }
+function renderTMat(){
+  var host = el('tmat-host'); if(!host){ return; }
+  host.innerHTML = '<div class="panel"><h2 style="font-size:16px;margin-bottom:4px">Add material</h2>' +
+    '<p style="font-size:13px;color:var(--ink-dim);margin-bottom:10px">Paste a link to a video or slides (YouTube, Google Drive, Panopto, Dropbox…), or upload a file. Students see the list under Materials.</p>' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end">' +
+      '<div class="field"><label>Title</label><input id="tmatTitle" placeholder="e.g. Week 3: OLS assumptions"></div>' +
+      '<div class="field"><label>Link (URL)</label><input id="tmatUrl" placeholder="https://…"></div>' +
+      '<div class="field"><label>Type</label><select id="tmatKind"><option value="video">Video</option><option value="slides">Slides</option><option value="link">Other</option></select></div>' +
+    '</div><div id="tmatMsg" style="font-size:13px;margin-top:6px"></div>' +
+    '<button class="btn gold sm" id="tmatAdd" style="margin-top:8px">Add material</button></div><div id="tmat-list"></div>';
+  if(window.MNFiles){ MNFiles.attach({ urlInput: el('tmatUrl'), titleInput: el('tmatTitle'), kindSelect: el('tmatKind'), courseId: function(){ return matCourse; } }); }
+  el('tmatAdd').onclick = function(){
+    var title = el('tmatTitle').value.trim(), url = el('tmatUrl').value.trim(), kind = el('tmatKind').value, msg = el('tmatMsg');
+    msg.style.color = '#ff8a8a';
+    if(!title || !url){ msg.textContent = 'Enter a title and a link, or upload a file.'; return; }
+    if(url.indexOf('http') !== 0 && url.indexOf('mnfile:') !== 0){ msg.textContent = 'Link must start with http:// or https:// (or use Upload a file).'; return; }
+    el('tmatAdd').disabled = true;
+    SB.from('eq_materials').insert({ course_id: matCourse, title: title, url: url, kind: kind, created_by: SESSION.user.id }).then(function(r){
+      el('tmatAdd').disabled = false;
+      if(r.error){ msg.textContent = /uuid/i.test(r.error.message) ? 'Materials can’t be added to this course.' : r.error.message; return; }
+      el('tmatTitle').value = ''; el('tmatUrl').value = ''; msg.textContent = '';
+      loadTMat();
+    });
+  };
+  loadTMat();
+}
+function loadTMat(){
+  var box = el('tmat-list'); if(!box){ return; }
+  box.innerHTML = '<span class="spin"></span> Loading…';
+  SB.from('eq_materials').select('*').eq('course_id', matCourse).order('created_at', { ascending: true }).then(function(r){
+    var rows = (r && r.data) || [];
+    if(!rows.length){ box.innerHTML = '<div class="panel"><p>No materials yet. Add a lecture video, slide link or file above.</p></div>'; return; }
+    box.innerHTML = '<div class="panel"><h2 style="font-size:15px;margin-bottom:8px">Shared with students</h2>' + rows.map(function(m){
+      var sub = m.body ? 'Posted by Asha' : (window.MNFiles ? MNFiles.label(m.url) : m.url);
+      return '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)">' +
+        '<div style="flex:1;min-width:0"><span style="margin-right:6px">' + eqMatIcon(m.kind) + '</span>' + eqMatLink(m, 'color:var(--teal-bright);text-decoration:none;') +
+        '<div style="font-size:11.5px;color:var(--ink-faint);margin-top:2px;overflow-wrap:anywhere">' + esc(sub || '') + '</div></div>' +
+        '<button class="btn ghost sm" data-deltmat="' + esc(m.id) + '">Remove</button></div>';
+    }).join('') + '</div>';
+    if(typeof MNSelfStudy!=='undefined' && MNSelfStudy.wireBodies){ MNSelfStudy.wireBodies(box); }
+    Array.prototype.forEach.call(box.querySelectorAll('[data-deltmat]'), function(b){
+      b.onclick = function(){
+        if(!confirm('Remove this material?')){ return; }
+        var id = b.getAttribute('data-deltmat');
+        (window.MNFiles ? MNFiles.deleteMaterial('eq_materials', id) : SB.from('eq_materials').delete().eq('id', id)).then(loadTMat);
+      };
+    });
+  });
+}
+
 
 function vDashboard(){
   var html = '<div class="page-h">Instructor Dashboard</div><div class="page-sub">' + esc(PROFILE.full_name||SESSION.user.email) + '</div>';
