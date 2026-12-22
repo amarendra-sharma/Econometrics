@@ -349,6 +349,7 @@ td.num,th.num{text-align:right;font-family:var(--mono)}
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script src="mn-course-files.js?v=1" data-fam="eq" data-client="SB"></script>
 <script src="mn-proctor.js?v=integ1"></script>
+<script src="mn-lms-export.js?v=lms1"></script>
 <script src="sheetwise-core.js?v=sw1"></script>
 <script src="eq-sw-portal.js?v=sw2"></script>
 <script src="mn-selfstudy.js?v=qcam1"></script>
@@ -2331,7 +2332,7 @@ function vGradebook(){
     'so every student is marked out of the same total. Click a letter to see the items behind it. <b>Total</b> ' +
     'renormalizes over the components that have data. Exam scores reflect each exam\u2019s attempt-scoring rule.</div>' +
     courseSelector(gbCourse, 'gbSwitch') +
-    '<div class="row" style="margin-bottom:12px"><button class="btn ghost sm" onclick="exportGradebook()">Export CSV</button></div>' +
+    '<div class="row" style="margin-bottom:12px"><button class="btn ghost sm" onclick="exportGradebook()">Export CSV</button> <button class="btn ghost sm" onclick="MNLms.run()" title="Make a file Brightspace, Canvas, Blackboard or Moodle can import">Export for LMS</button></div>' +
     '<div id="gb-host"></div>';
   if(gbCourse){ loadGradebook(); }
 }
@@ -2493,6 +2494,7 @@ function exportGradebook(){
     rows.push([g.name, g.email, r1(g.reading), r1(g.quizzes), g.labs!=null?r1(g.labs):'', g.mid!=null?r1(g.mid):'', g.fin!=null?r1(g.fin):'', r1(g.total),
                g.duePct!=null?r1(g.duePct):'', g.letter||'']); }
   var csv = rows.map(function(r){ return r.map(csvCell).join(','); }).join('\n');
+  if(window.MNLms && MNLms.take(csv, 'gradebook')){ return; }
   var blob = new Blob([csv], { type:'text/csv' });
   var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
   a.download = 'gradebook.csv'; document.body.appendChild(a); a.click(); document.body.removeChild(a);
